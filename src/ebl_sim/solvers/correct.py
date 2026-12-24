@@ -30,7 +30,8 @@ def dose_pec(target: np.ndarray, psf, dx_nm: float, *,
         step = absorbed_energy(err, psf, dx_nm)
         dose = np.clip(dose + gain * step, dose_min, dose_max) * target
     if dose_levels:
-        levels = np.linspace(dose_min, dose_max, dose_levels)
+        lo_lvl = dose_max / dose_levels if dose_min <= 0.0 else dose_min
+        levels = np.linspace(lo_lvl, dose_max, dose_levels)
         idx = np.abs(dose[..., None] - levels).argmin(axis=-1)
         dose = levels[idx] * target
     return dose

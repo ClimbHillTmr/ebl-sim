@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ebl-sim"
-version = "0.5.0"
+version = "0.5.3"
 description = "Clean-room open-source 30/100 kV Electron-Beam Lithography (EBL) exposure physics, 3D Mack resist model, GDSII I/O, and textbook PEC workbench"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -23,4 +23,8 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+pythonpath = ["src"]
+markers = [
+    "slow: marks tests that take noticeably longer than unit tests",
+]
+addopts = "-q -m 'not slow'"

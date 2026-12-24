@@ -48,6 +48,7 @@ class MackResist3DConfig:
 
     threshold: float = 0.5
     resist_thickness_nm: float = 200.0
+    ref_thickness_nm: float = 200.0
     n_z_slices: int = 5
     spot_sigma_nm: float = 2.5
     diffusion_sigma_nm: float = 1.8
@@ -66,6 +67,7 @@ class MackResist3DConfig:
             return cls(
                 threshold=threshold,
                 resist_thickness_nm=300.0,
+                ref_thickness_nm=300.0,
                 n_z_slices=5,
                 spot_sigma_nm=2.2,
                 diffusion_sigma_nm=1.8,
@@ -76,6 +78,7 @@ class MackResist3DConfig:
         return cls(
             threshold=threshold,
             resist_thickness_nm=200.0,
+            ref_thickness_nm=200.0,
             n_z_slices=5,
             spot_sigma_nm=2.5,
             diffusion_sigma_nm=1.8,
@@ -84,11 +87,17 @@ class MackResist3DConfig:
             lateral_diffusion_nm=1.2,
         )
 
+    def scaled_depth_spread_nm(self) -> float:
+        """Physical Greeneich z^{3/2} forward-scatter broadening scaled by actual resist thickness."""
+        h_ratio = max(float(self.resist_thickness_nm), 1.0) / max(float(self.ref_thickness_nm), 1.0)
+        return float(self.depth_spread_nm) * (h_ratio ** 1.5)
+
     def effective_2d_psf(self, base_psf: DoubleGaussian) -> DoubleGaussian:
-        """Depth-averaged effective 2D DoubleGaussian incorporating spot, diffusion & z-spread."""
+        """Depth-averaged effective 2D DoubleGaussian incorporating spot, diffusion & thickness-scaled z-spread."""
         extra_alpha2_top = 2.0 * (float(self.spot_sigma_nm) ** 2 + float(self.diffusion_sigma_nm) ** 2)
+        ds = self.scaled_depth_spread_nm()
         alpha_eff = np.sqrt(
-            float(base_psf.alpha_nm) ** 2 + extra_alpha2_top + 0.5 * (float(self.depth_spread_nm) ** 2)
+            float(base_psf.alpha_nm) ** 2 + extra_alpha2_top + 0.5 * (ds**2)
         )
         beta_eff = np.sqrt(float(base_psf.beta_nm) ** 2 + extra_alpha2_top)
         return DoubleGaussian(alpha_nm=float(alpha_eff), beta_nm=float(beta_eff), eta=float(base_psf.eta))
@@ -115,30 +124,41 @@ class PhysicalProcessOracle:
         self.config = config
 
     def mack_soluble_fraction(self, energy: np.ndarray | float) -> np.ndarray:
-        """Bounded [0, 1] Mack converted/soluble resist fraction m_sol(E)."""
+        """Strictly bounded [0, 1] exponential Dill-Mack soluble resist fraction f_sol(E).
+
+        Uses first-order Dill kinetics M(E) = exp(-C * E) where C = -ln(m_th) / E_th so
+        M(E_th) = m_th, paired with the bounded Mack (1987) 4-parameter dissolution curve:
+          m = 1 - M(E) in [0, 1),
+          f_sol = (a + 1) * m^n / (a + m^n) in [0, 1].
+        """
         cfg = self.config
         n = float(cfg.mack_gamma)
-        m_th = float(cfg.mack_m_th)
-        a_mack = ((n + 1.0) / max(n - 1.0, 1e-6)) * ((1.0 - m_th) ** n)
-        e_norm = np.maximum(np.asarray(energy, dtype=float), 0.0) / max(float(cfg.threshold), 1e-9)
-        u = (e_norm * (1.0 - m_th)) ** n
-        return (a_mack + 1.0) * u / (a_mack + u + 1e-30)
+        m_th = float(np.clip(cfg.mack_m_th, 0.05, 0.95))
+        e_th = max(float(cfg.threshold), 1e-9)
+        c_dill = -np.log(m_th) / e_th
+        m_inhib = np.exp(-c_dill * np.maximum(np.asarray(energy, dtype=float), 0.0))
+        m_conv = np.clip(1.0 - m_inhib, 0.0, 1.0)
+        m_conv_th = 1.0 - m_th
+        a_mack = ((n + 1.0) / max(n - 1.0, 1e-6)) * (m_conv_th**n)
+        u = m_conv**n
+        return np.clip((a_mack + 1.0) * u / (a_mack + u + 1e-30), 0.0, 1.0)
 
     def mack_rate(self, energy: np.ndarray | float) -> np.ndarray:
-        """Mack 4-parameter positive-resist dissolution rate R(E) in nm/s."""
+        """Mack (1987) 4-parameter positive-resist dissolution rate R(E) in [R_min, R_max] nm/s."""
         cfg = self.config
-        return float(cfg.r_max_nm_s) * self.mack_soluble_fraction(energy) + float(cfg.r_min_nm_s)
+        return float(cfg.r_min_nm_s) + (float(cfg.r_max_nm_s) - float(cfg.r_min_nm_s)) * self.mack_soluble_fraction(energy)
 
     def _raw_inverse_clearing_times(
         self,
         base_open_energy: np.ndarray,
         dx_nm: float,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Compute 1/T_clear at top slice and full-thickness bottom resist with Fickian species diffusion."""
+        """Compute 1/T_clear at top slice and full-thickness bottom resist with thickness-scaled z-spread."""
         cfg = self.config
         nz = max(2, int(cfg.n_z_slices))
         dz = float(cfg.resist_thickness_nm) / nz
         sig_base2 = float(cfg.spot_sigma_nm) ** 2 + float(cfg.diffusion_sigma_nm) ** 2
+        ds = cfg.scaled_depth_spread_nm()
         lat_px = float(cfg.lateral_diffusion_nm) / float(dx_nm)
 
         t_clear_acc = np.zeros_like(base_open_energy, dtype=float)
@@ -146,7 +166,7 @@ class PhysicalProcessOracle:
 
         for k in range(nz):
             z_frac = (k + 0.5) / nz
-            sig_z_nm = np.sqrt(sig_base2 + (float(cfg.depth_spread_nm) ** 2) * (z_frac**3))
+            sig_z_nm = np.sqrt(sig_base2 + (ds**2) * (z_frac**3))
             sig_px = sig_z_nm / float(dx_nm)
             e_slice = (
                 ndimage.gaussian_filter(base_open_energy, sigma=sig_px, mode="nearest")
@@ -157,7 +177,7 @@ class PhysicalProcessOracle:
             if lat_px > 0.05:
                 # Fickian lateral diffusion on bounded soluble species [0, 1] (zero 1/R_min blowup)
                 m_sol = ndimage.gaussian_filter(m_sol, sigma=lat_px, mode="nearest")
-            rate_z = float(cfg.r_max_nm_s) * m_sol + float(cfg.r_min_nm_s)
+            rate_z = float(cfg.r_min_nm_s) + (float(cfg.r_max_nm_s) - float(cfg.r_min_nm_s)) * m_sol
             dt_z = dz / np.maximum(rate_z, 1e-9)
             if k == 0:
                 t_top_slice = dt_z
@@ -172,7 +192,7 @@ class PhysicalProcessOracle:
         *,
         alpha_ref_nm: float = 10.0,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Integrate 3D Mack dissolution kinetics and return threshold-calibrated top/bottom fields."""
+        """Integrate 3D Dill-Mack dissolution kinetics and return slope-faithful top/bottom fields."""
         _ = alpha_ref_nm
         cfg = self.config
         nz = max(2, int(cfg.n_z_slices))
@@ -182,9 +202,20 @@ class PhysicalProcessOracle:
         t_top_ref = dz / max(r_ref, 1e-12)
 
         inv_t_top, inv_t_bot = self._raw_inverse_clearing_times(base_open_energy, dx_nm)
-        inv_gamma = 1.0 / max(float(cfg.mack_gamma), 1.0)
-        phi_bot = float(cfg.threshold) * np.power(np.maximum(t_dev * inv_t_bot, 0.0), inv_gamma)
-        phi_top = float(cfg.threshold) * np.power(np.maximum(t_top_ref * inv_t_top, 0.0), inv_gamma)
+        n = float(cfg.mack_gamma)
+        m_th = float(np.clip(cfg.mack_m_th, 0.05, 0.95))
+        m_conv_th = 1.0 - m_th
+        a_mack = ((n + 1.0) / max(n - 1.0, 1e-6)) * (m_conv_th**n)
+        eff_exp = max(
+            1.0,
+            n
+            * (a_mack / (a_mack + m_conv_th**n))
+            * (-np.log(m_th) * m_th / max(m_conv_th, 1e-6))
+            * ((float(cfg.r_max_nm_s) - float(cfg.r_min_nm_s)) * self.mack_soluble_fraction(cfg.threshold) / max(r_ref, 1e-12)),
+        )
+        inv_eff = 1.0 / eff_exp
+        phi_bot = float(cfg.threshold) * np.power(np.maximum(t_dev * inv_t_bot, 0.0), inv_eff)
+        phi_top = float(cfg.threshold) * np.power(np.maximum(t_top_ref * inv_t_top, 0.0), inv_eff)
         return phi_top, phi_bot
 
     def evaluate_dose(

@@ -10,6 +10,76 @@ import numpy as np
 from scipy import integrate, special
 
 
+_GL4_NODES, _GL4_WEIGHTS = np.polynomial.legendre.leggauss(4)
+_GL4_OFFSETS = 0.5 * _GL4_NODES  # in [-0.5, 0.5] pixel units
+_GL4_W = 0.5 * _GL4_WEIGHTS  # sums to 1.0
+
+
+def pixel_integrated_kernel(
+    psf_or_radial,
+    dy_nm: np.ndarray,
+    dx_nm_arr: np.ndarray,
+    dx_nm: float,
+    *,
+    near_radius_px: int | None = None,
+) -> np.ndarray:
+    """Evaluate 2D discrete PSF kernel integrated over each pixel cell [x-dx/2, x+dx/2] x [y-dx/2, y+dx/2].
+
+    Uses closed-form separable 2D `erf` cell integration for `DoubleGaussian`, and
+    4x4 Gauss-Legendre sub-pixel quadrature in the steep near-field core for arbitrary
+    radial callables (preserving energy conservation when `dx_nm >= alpha_nm`).
+    """
+    dy = np.asarray(dy_nm, dtype=float)
+    dx_v = np.asarray(dx_nm_arr, dtype=float)
+    pitch = float(dx_nm)
+    half = 0.5 * pitch
+
+    if isinstance(psf_or_radial, DoubleGaussian):
+        a, b, e = psf_or_radial.alpha_nm, psf_or_radial.beta_nm, psf_or_radial.eta
+        # Separable 1D erf integrals over [c - dx/2, c + dx/2]
+        if dy.ndim == 1 and dx_v.ndim == 1:
+            ex_f = 0.5 * (special.erf((dx_v + half) / a) - special.erf((dx_v - half) / a))
+            ey_f = 0.5 * (special.erf((dy + half) / a) - special.erf((dy - half) / a))
+            ex_b = 0.5 * (special.erf((dx_v + half) / b) - special.erf((dx_v - half) / b))
+            ey_b = 0.5 * (special.erf((dy + half) / b) - special.erf((dy - half) / b))
+            return (np.outer(ey_f, ex_f) + e * np.outer(ey_b, ex_b)) / (1.0 + e)
+        ex_f = 0.5 * (special.erf((dx_v + half) / a) - special.erf((dx_v - half) / a))
+        ey_f = 0.5 * (special.erf((dy + half) / a) - special.erf((dy - half) / a))
+        ex_b = 0.5 * (special.erf((dx_v + half) / b) - special.erf((dx_v - half) / b))
+        ey_b = 0.5 * (special.erf((dy + half) / b) - special.erf((dy - half) / b))
+        return (ex_f * ey_f + e * ex_b * ey_b) / (1.0 + e)
+
+    radial_fn = psf_or_radial.radial if hasattr(psf_or_radial, "radial") else psf_or_radial
+    if dy.ndim == 1 and dx_v.ndim == 1:
+        xx, yy = np.meshgrid(dx_v, dy)
+    else:
+        xx, yy = dx_v, dy
+
+    rr = np.hypot(xx, yy)
+    out = np.asarray(radial_fn(rr), dtype=float) * (pitch**2)
+
+    if near_radius_px is None:
+        near_nm = max(40.0, 2.5 * pitch)
+    else:
+        near_nm = float(near_radius_px) * pitch
+    near_mask = (np.abs(xx) <= near_nm + 1e-9) & (np.abs(yy) <= near_nm + 1e-9)
+    if np.any(near_mask):
+        xn = xx[near_mask]
+        yn = yy[near_mask]
+        ox = _GL4_OFFSETS * pitch
+        oy = _GL4_OFFSETS * pitch
+        acc = np.zeros_like(xn, dtype=float)
+        for qy_i in range(4):
+            yq = yn + oy[qy_i]
+            wy = _GL4_W[qy_i]
+            for qx_i in range(4):
+                xq = xn + ox[qx_i]
+                wx = _GL4_W[qx_i]
+                acc += (wy * wx) * np.asarray(radial_fn(np.hypot(xq, yq)), dtype=float)
+        out[near_mask] = acc * (pitch**2)
+    return out
+
+
 def analytic_gaussian_rect_energy(
     xx_nm: np.ndarray,
     yy_nm: np.ndarray,
@@ -42,11 +112,13 @@ class DoubleGaussian:
             np.exp(-(r / a) ** 2) / a**2 + e * np.exp(-(r / b) ** 2) / b**2
         ) / (np.pi * (1.0 + e))
 
-    def kernel(self, shape: tuple[int, int], dx_nm: float) -> np.ndarray:
-        """FFT-ordered discrete convolution kernel (periodic grid; no truncation renorm)."""
+    def kernel(self, shape: tuple[int, int], dx_nm: float, *, pixel_integrate: bool = True) -> np.ndarray:
+        """FFT-ordered discrete convolution kernel (pixel-integrated by default; no truncation renorm)."""
         ny, nx = shape
         y = np.where(np.arange(ny) <= ny // 2, np.arange(ny), np.arange(ny) - ny) * dx_nm
         x = np.where(np.arange(nx) <= nx // 2, np.arange(nx), np.arange(nx) - nx) * dx_nm
+        if pixel_integrate:
+            return pixel_integrated_kernel(self, y, x, dx_nm)
         xx, yy = np.meshgrid(x, y)
         return self.radial(np.hypot(xx, yy)) * dx_nm**2
 
@@ -78,9 +150,9 @@ class TripleGaussian:
         a, b, g, e, nu = self.alpha_nm, self.beta_nm, self.gamma_nm, self.eta, self.nu
         fwd = np.exp(-(r / a) ** 2) / (np.pi * a**2)
         back = e * np.exp(-(r / b) ** 2) / (np.pi * b**2)
-        # Integral over R^2 of exp(-sqrt(r/g)) is 2*pi * 24 * g^2 = 48*pi*g^2
-        # Keep legacy urpec v2 parameterisation when used directly, or note integral weight.
-        tail = nu * np.exp(-np.sqrt(r / g)) / (2.0 * np.pi * g**2)
+        # Exact integral over R^2 of exp(-sqrt(r/g)):
+        # let u = sqrt(r/g), r = g*u^2, dr = 2*g*u du -> 4*pi*g^2 * int_0^inf u^3 exp(-u) du = 24*pi*g^2
+        tail = nu * np.exp(-np.sqrt(r / g)) / (24.0 * np.pi * g**2)
         return (fwd + back + tail) / (1.0 + e + nu)
 
     kernel = DoubleGaussian.kernel
@@ -129,6 +201,9 @@ class TabulatedRadialPSF:
         r, d = r[order], d[order]
         if normalize:
             norm = float(2.0 * np.pi * integrate.trapezoid(r * d, r))
+            if r[0] > 0.0:
+                # Include inner disk [0, r[0]] matching flat clamping in radial().
+                norm += float(np.pi * (r[0] ** 2) * d[0])
             if norm <= 0.0:
                 raise ValueError("Tabulated PSF has zero radial integral")
             d = d / norm

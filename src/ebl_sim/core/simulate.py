@@ -34,7 +34,10 @@ class OpenConvolutionOperator:
         dx_nm: float,
         *,
         max_radius_nm: float | None = None,
+        pixel_integrate: bool = True,
     ) -> None:
+        from ebl_sim.core.psf import DoubleGaussian, pixel_integrated_kernel
+
         ny, nx = shape
         self.shape = (ny, nx)
         self.dx_nm = float(dx_nm)
@@ -50,8 +53,15 @@ class OpenConvolutionOperator:
 
         ky = np.arange(-ry, ry + 1, dtype=float) * dx_nm
         kx = np.arange(-rx, rx + 1, dtype=float) * dx_nm
-        kxx, kyy = np.meshgrid(kx, ky)
-        k_spatial = np.asarray(radial_fn(np.hypot(kxx, kyy)), dtype=float) * (dx_nm**2)
+        if pixel_integrate:
+            bound_obj = getattr(radial_fn, "__self__", None)
+            if isinstance(bound_obj, DoubleGaussian) and getattr(radial_fn, "__name__", "") == "radial":
+                k_spatial = pixel_integrated_kernel(bound_obj, ky, kx, self.dx_nm)
+            else:
+                k_spatial = pixel_integrated_kernel(radial_fn, ky, kx, self.dx_nm)
+        else:
+            kxx, kyy = np.meshgrid(kx, ky)
+            k_spatial = np.asarray(radial_fn(np.hypot(kxx, kyy)), dtype=float) * (dx_nm**2)
 
         buf = np.zeros(self._fft_shape, dtype=float)
         buf[: ry + 1, : rx + 1] = k_spatial[ry:, rx:]
@@ -149,11 +159,13 @@ class MultiScaleOperator:
             self.ms_psf.radial_short,
             self.dx_nm,
             max_radius_nm=self.ms_psf.short_cutoff_nm,
+            pixel_integrate=True,
         )
         self._far_op = OpenConvolutionOperator(
             self.coarse_shape,
             self.ms_psf.radial_long,
             self.dx_coarse_nm,
+            pixel_integrate=True,
         )
 
         if external_energy_fine is not None:

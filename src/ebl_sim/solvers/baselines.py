@@ -182,6 +182,7 @@ def _fracture_urpec_dividexy(
     mask_bool: np.ndarray,
     *,
     d_clear: float,
+    dose_min: float = 0.0,
     dose_max: float,
     n_urpec_levels: int = 15,
     frac_num: int = 4,
@@ -189,7 +190,7 @@ def _fracture_urpec_dividexy(
     max_depth: int = 10,
 ) -> tuple[np.ndarray, list[FracturedRect]]:
     """Faithful clean-room `urpec` (`fracturePoly.m` / `DIVIDEXY`) 4x4 directional fracturing."""
-    d_min_u = 1.0 * float(d_clear)
+    d_min_u = min(float(dose_max), max(float(dose_min), float(d_clear)))
     d_max_u = max(d_min_u, min(float(dose_max), 2.0 * float(d_clear)))
     levels = np.linspace(d_min_u, d_max_u, max(2, int(n_urpec_levels)))
     d_step = float(levels[1] - levels[0]) if len(levels) > 1 else 0.08
@@ -307,6 +308,7 @@ def solve_urpec_richardson(
             dose,
             mask_bool,
             d_clear=interior_goal,
+            dose_min=dose_min,
             dose_max=dose_max,
             n_urpec_levels=15,
             frac_num=4,
@@ -620,9 +622,10 @@ def solve_yao_pesa_binary(
             break
         work_mask = next_mask
 
-    best_flt = best_mask.astype(float)
+    bin_dose = float(np.clip(1.0, max(float(dose_min), 1e-6), float(dose_max)))
+    best_flt = best_mask.astype(float) * bin_dose
     q_dose, patches = fracture_dose_map(
-        best_flt, best_flt, dose_min=0.0, dose_max=max(1.0, float(dose_max)), dose_levels=None
+        best_flt, best_mask.astype(float), dose_min=dose_min, dose_max=max(bin_dose, float(dose_max)), dose_levels=None
     )
     wstats = _writability_stats(best_flt, best_mask, q_dose, dose_min, dose_max)
     return PECResult(

@@ -37,7 +37,7 @@ from ebl_sim.solvers.baselines import PECResult
 from ebl_sim.core.fracture import FracturedRect
 from ebl_sim.core.layout import Grid
 
-MAX_GDS_VERTICES: int = 8191
+MAX_GDS_VERTICES: int = 8190  # open polygon vertices -> 8191 closed XY points per GDSII spec
 MAX_GDS_DATATYPE_LEGACY: int = 63
 MAX_GDS_DATATYPE: int = 32767
 
@@ -281,7 +281,7 @@ def rasterize_polygons(
     polygons_nm: Sequence[np.ndarray],
     grid: Grid,
     origin_nm: tuple[float, float] = (0.0, 0.0),
-    fill_rule: FillRule = "evenodd",
+    fill_rule: FillRule = "union",
 ) -> np.ndarray:
     """Rasterize polygon vertex arrays (in nm) onto a centred :class:`Grid`.
 
@@ -294,9 +294,11 @@ def rasterize_polygons(
     origin_nm:
         ``(cx_nm, cy_nm)`` subtracted from polygon coordinates before rasterizing.
     fill_rule:
-        - ``"evenodd"`` (default): global XOR parity across all polygons so inner
-          hole polygons cancel outer polygons regardless of winding direction.
-        - ``"union"``: boolean OR across polygons (each polygon uses even-odd fill).
+        - ``"union"`` (default, GDSII standard): boolean OR across polygons (each
+          polygon uses even-odd fill) so overlapping Manhattan rectangles never punch
+          XOR holes at intersections.
+        - ``"evenodd"``: global XOR parity across all polygons so inner hole polygons
+          cancel outer polygons regardless of winding direction.
         - ``"nonzero"``: signed winding-number rule across all polygons.
 
     Returns
@@ -350,7 +352,7 @@ def read_gds_target(
     margin_nm: float = 100.0,
     grid: Grid | None = None,
     origin_nm: tuple[float, float] | None = None,
-    fill_rule: FillRule = "evenodd",
+    fill_rule: FillRule = "union",
 ) -> GdsRasterLayout:
     """Read a GDSII/OASIS layout (or ``gdstk.Library``) and rasterize to a ``Grid``.
 
@@ -395,9 +397,22 @@ def read_gds_target(
 
         half_w = max(abs(xmax - cx), abs(xmin - cx)) + float(margin_nm)
         half_h = max(abs(ymax - cy), abs(ymin - cy)) + float(margin_nm)
-        # Odd dimensions guarantee symmetric coverage around the centred origin.
-        nx = max(1, int(2 * math.ceil(half_w / effective_dx) + 1))
-        ny = max(1, int(2 * math.ceil(half_h / effective_dx) + 1))
+        # Match grid parity to feature bbox span when aligned to effective_dx so pixel outer
+        # edges (i - 0.5*N)*dx + c land EXACTLY on xmin/xmax/ymin/ymax (zero 0.5*dx shift).
+        span_x_px = (xmax - xmin) / effective_dx
+        span_y_px = (ymax - ymin) / effective_dx
+        want_even_x = (
+            abs(span_x_px - round(span_x_px)) < 1e-6
+            and (int(round(span_x_px)) % 2 == 0)
+            and origin_nm is None
+        )
+        want_even_y = (
+            abs(span_y_px - round(span_y_px)) < 1e-6
+            and (int(round(span_y_px)) % 2 == 0)
+            and origin_nm is None
+        )
+        nx = max(2 if want_even_x else 1, int(2 * math.ceil(half_w / effective_dx) + (0 if want_even_x else 1)))
+        ny = max(2 if want_even_y else 1, int(2 * math.ceil(half_h / effective_dx) + (0 if want_even_y else 1)))
         resolved_grid = Grid(shape=(ny, nx), dx_nm=effective_dx)
     else:
         resolved_grid = grid
@@ -478,15 +493,14 @@ def build_dose_table(
     dt_to_dose: dict[int, float] = {i: d for i, d in enumerate(levels)}
     dose_to_dt: dict[float, int] = {d: i for i, d in enumerate(levels)}
 
-    # Also bind exact float values found in patches if dose_levels was explicitly supplied.
-    if dose_levels is not None:
-        for r in patches:
-            d = float(r.dose)
-            if d <= 0.0:
-                raise ValueError(f"FracturedRect dose must be > 0, got {d}")
-            if d not in dose_to_dt:
-                best_i = min(range(len(levels)), key=lambda idx: abs(levels[idx] - d))
-                dose_to_dt[d] = best_i
+    # Bind exact float values found in patches so float jitter < atol never triggers KeyError.
+    for r in patches:
+        d = float(r.dose)
+        if d <= 0.0:
+            raise ValueError(f"FracturedRect dose must be > 0, got {d}")
+        if d not in dose_to_dt:
+            best_i = min(range(len(levels)), key=lambda idx: abs(levels[idx] - d))
+            dose_to_dt[d] = best_i
 
     return dt_to_dose, dose_to_dt
 
@@ -563,14 +577,18 @@ def rect_to_gds_bounds_nm(
     grid: Grid,
     origin_nm: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[float, float, float, float]:
-    """Convert a ``FracturedRect`` pixel slice to physical GDS ``(x0, y0, x1, y1)`` in nm."""
+    """Convert a ``FracturedRect`` pixel slice to physical GDS ``(x0, y0, x1, y1)`` in nm.
+
+    Matches centred ``Grid`` pixel centres ``(i - 0.5*(N - 1)) * dx + origin`` so each
+    pixel ``i`` covers ``[(i - 0.5*N)*dx + origin, (i + 1 - 0.5*N)*dx + origin]``.
+    """
     ny, nx = grid.shape
     dx = float(grid.dx_nm)
     cx, cy = float(origin_nm[0]), float(origin_nm[1])
-    x0_nm = (rect.x0 - nx // 2 - 0.5) * dx + cx
-    x1_nm = (rect.x1 - nx // 2 - 0.5) * dx + cx
-    y0_nm = (rect.y0 - ny // 2 - 0.5) * dx + cy
-    y1_nm = (rect.y1 - ny // 2 - 0.5) * dx + cy
+    x0_nm = (rect.x0 - 0.5 * nx) * dx + cx
+    x1_nm = (rect.x1 - 0.5 * nx) * dx + cx
+    y0_nm = (rect.y0 - 0.5 * ny) * dx + cy
+    y1_nm = (rect.y1 - 0.5 * ny) * dx + cy
     return (x0_nm, y0_nm, x1_nm, y1_nm)
 
 
@@ -585,7 +603,7 @@ def export_pec_gds(
     merge: bool = True,
     dose_table_path: str | Path | None = None,
     unit: float = 1e-6,
-    precision: float = 1e-9,
+    precision: float = 1e-10,
 ) -> GdsExportResult:
     """Export quantized PEC fractured rectangles to GDSII with dose mapped to datatype.
 
@@ -607,12 +625,18 @@ def export_pec_gds(
     dbu_nm = precision * 1e9
     scale_from_nm = 1.0 / (unit * 1e9)
 
-    # Warn if grid spacing is not an exact integer multiple of the GDSII DBU.
+    # Warn if grid spacing OR half-pixel edge offset is not an integer multiple of GDSII DBU.
     dx_dbu = grid.dx_nm / dbu_nm
-    if not math.isclose(dx_dbu, round(dx_dbu), rel_tol=0.0, abs_tol=1e-6):
+    off_x_dbu = (0.5 * grid.shape[1] * grid.dx_nm - float(origin_nm[0])) / dbu_nm
+    off_y_dbu = (0.5 * grid.shape[0] * grid.dx_nm - float(origin_nm[1])) / dbu_nm
+    if not (
+        math.isclose(dx_dbu, round(dx_dbu), rel_tol=0.0, abs_tol=1e-6)
+        and math.isclose(off_x_dbu, round(off_x_dbu), rel_tol=0.0, abs_tol=1e-6)
+        and math.isclose(off_y_dbu, round(off_y_dbu), rel_tol=0.0, abs_tol=1e-6)
+    ):
         warnings.warn(
-            f"grid.dx_nm ({grid.dx_nm} nm) is not an integer multiple of GDSII DBU "
-            f"({dbu_nm} nm); coordinates will snap to DBU on export.",
+            f"grid pitch ({grid.dx_nm} nm) or half-pixel edge offset is not an integer multiple of "
+            f"GDSII DBU ({dbu_nm} nm); coordinates will snap to DBU on export.",
             UserWarning,
             stacklevel=2,
         )
@@ -697,8 +721,13 @@ def reconstruct_dose_map(
     origin_nm: tuple[float, float] = (0.0, 0.0),
     layer: int = 1,
     cell_name: str | None = None,
+    accumulate_overlaps: bool = True,
 ) -> np.ndarray:
-    """Re-read an exported dose-datatype GDSII file and reconstruct its 2D dose map."""
+    """Re-read an exported dose-datatype GDSII file and reconstruct its 2D dose map.
+
+    When ``accumulate_overlaps=True`` (default, matching physical multi-pass / sleeve+core
+    exposures), overlapping polygons on distinct datatypes add linearly (``+=``).
+    """
     dt_map = (
         dose_table
         if isinstance(dose_table, dict)
@@ -719,5 +748,8 @@ def reconstruct_dose_map(
         except ValueError:
             # Datatype may have zero polygons if not used in the layout.
             continue
-        dose_map[raster.target] = float(dose)
+        if accumulate_overlaps:
+            dose_map[raster.target] += float(dose)
+        else:
+            dose_map[raster.target] = float(dose)
     return dose_map

@@ -118,16 +118,26 @@ def fracture_dose_map(
 
         can_split_y = h >= 2 * min_px
         can_split_x = w >= 2 * min_px
-        if d_range > tol_range and (can_split_y or can_split_x):
+        axis_split_ok_y = False
+        axis_split_ok_x = False
+        if d_range > tol_range:
+            if can_split_y:
+                row_means = sub.mean(axis=1)
+                axis_split_ok_y = float(row_means.max() - row_means.min()) > 0.25 * tol_range
+            if can_split_x:
+                col_means = sub.mean(axis=0)
+                axis_split_ok_x = float(col_means.max() - col_means.min()) > 0.25 * tol_range
+
+        if d_range > tol_range and (axis_split_ok_y or axis_split_ok_x):
             # Choose axis with larger dose variation across halves (preferring longer axis on tie)
             split_y = False
-            if can_split_y and can_split_x:
+            if axis_split_ok_y and axis_split_ok_x:
                 my = y0 + h // 2
                 mx = x0 + w // 2
                 diff_y = abs(float(d[y0:my, x0:x1].mean() - d[my:y1, x0:x1].mean()))
                 diff_x = abs(float(d[y0:y1, x0:mx].mean() - d[y0:y1, mx:x1].mean()))
                 split_y = (diff_y * h) >= (diff_x * w)
-            elif can_split_y:
+            elif axis_split_ok_y:
                 split_y = True
 
             if split_y:

@@ -42,4 +42,4 @@ from .solvers.baselines import (
 )
 from .solvers.correct import dose_pec
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"

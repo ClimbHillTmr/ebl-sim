@@ -185,9 +185,13 @@
     return norm * (Math.exp(-r2 / a2) / a2 + (psf.eta * Math.exp(-r2 / b2)) / b2);
   }
 
+  function cellErf1D(centerNm, halfNm, sigmaNm) {
+    return 0.5 * (erf((centerNm + halfNm) / sigmaNm) - erf((centerNm - halfNm) / sigmaNm));
+  }
+
   const _openOpCache = new Map();
   function getOpenOperator(ny, nx, dxNm, psf) {
-    const key = `${ny}x${nx}@${dxNm}:${psf.alpha_nm}:${psf.beta_nm}:${psf.eta}`;
+    const key = `${ny}x${nx}@${dxNm}:${psf.alpha_nm}:${psf.beta_nm}:${psf.eta}:cellint`;
     let op = _openOpCache.get(key);
     if (op) return op;
 
@@ -197,15 +201,33 @@
     const fx = nextPow2(nx + rx);
     const kRe = new Float64Array(fy * fx);
     const kIm = new Float64Array(fy * fx);
-    const dx2 = dxNm * dxNm;
+    const half = 0.5 * dxNm;
+    const wA = 1.0 / (1.0 + psf.eta);
+    const wB = psf.eta / (1.0 + psf.eta);
+
+    const exA = new Float64Array(2 * rx + 1);
+    const exB = new Float64Array(2 * rx + 1);
+    for (let dx = -rx; dx <= rx; dx++) {
+      const xNm = dx * dxNm;
+      exA[dx + rx] = cellErf1D(xNm, half, psf.alpha_nm);
+      exB[dx + rx] = cellErf1D(xNm, half, psf.beta_nm);
+    }
+    const eyA = new Float64Array(2 * ry + 1);
+    const eyB = new Float64Array(2 * ry + 1);
+    for (let dy = -ry; dy <= ry; dy++) {
+      const yNm = dy * dxNm;
+      eyA[dy + ry] = cellErf1D(yNm, half, psf.alpha_nm);
+      eyB[dy + ry] = cellErf1D(yNm, half, psf.beta_nm);
+    }
 
     for (let dy = -ry; dy <= ry; dy++) {
       const wrY = dy >= 0 ? dy : fy + dy;
-      const yNm = dy * dxNm;
+      const ya = eyA[dy + ry];
+      const yb = eyB[dy + ry];
+      const rowOff = wrY * fx;
       for (let dx = -rx; dx <= rx; dx++) {
         const wrX = dx >= 0 ? dx : fx + dx;
-        const rNm = Math.hypot(dx * dxNm, yNm);
-        kRe[wrY * fx + wrX] = psfRadialDoubleGaussian(rNm, psf) * dx2;
+        kRe[rowOff + wrX] = wA * ya * exA[dx + rx] + wB * yb * exB[dx + rx];
       }
     }
     fft2d(kRe, kIm, fy, fx, false);
@@ -255,13 +277,33 @@
     const kIm = new Float64Array(ny * nx);
     const hy = Math.floor(ny / 2);
     const hx = Math.floor(nx / 2);
+    const half = 0.5 * dxNm;
+    const wA = 1.0 / (1.0 + psf.eta);
+    const wB = psf.eta / (1.0 + psf.eta);
+
+    const exA = new Float64Array(nx);
+    const exB = new Float64Array(nx);
+    for (let x = 0; x < nx; x++) {
+      const xNm = (x <= hx ? x : x - nx) * dxNm;
+      exA[x] = cellErf1D(xNm, half, psf.alpha_nm);
+      exB[x] = cellErf1D(xNm, half, psf.beta_nm);
+    }
+    const eyA = new Float64Array(ny);
+    const eyB = new Float64Array(ny);
+    for (let y = 0; y < ny; y++) {
+      const yNm = (y <= hy ? y : y - ny) * dxNm;
+      eyA[y] = cellErf1D(yNm, half, psf.alpha_nm);
+      eyB[y] = cellErf1D(yNm, half, psf.beta_nm);
+    }
+
     let sum = 0.0;
     for (let y = 0; y < ny; y++) {
-      const dy = y <= hy ? y : y - ny;
+      const ya = eyA[y];
+      const yb = eyB[y];
+      const off = y * nx;
       for (let x = 0; x < nx; x++) {
-        const dx = x <= hx ? x : x - nx;
-        const v = psfRadialDoubleGaussian(Math.hypot(dx * dxNm, dy * dxNm), psf) * dxNm * dxNm;
-        kRe[y * nx + x] = v;
+        const v = wA * ya * exA[x] + wB * yb * exB[x];
+        kRe[off + x] = v;
         sum += v;
       }
     }
@@ -461,7 +503,7 @@
 
   function gaussianBlur2D(field, ny, nx, sigmaPx, openPad) {
     if (sigmaPx <= 0.05) return Float64Array.from(field);
-    const rad = Math.max(1, Math.min(28, Math.ceil(3.5 * sigmaPx)));
+    const rad = Math.max(1, Math.min(Math.max(ny, nx), Math.ceil(3.5 * sigmaPx)));
     const ker = new Float64Array(2 * rad + 1);
     let kSum = 0.0;
     const inv2s2 = 0.5 / (sigmaPx * sigmaPx);
@@ -594,13 +636,15 @@
       const eCur = op.forward(dose);
       for (let i = 0; i < ny * nx; i++) {
         if (target[i] > 0.5) {
-          dose[i] = dose[i] + gain * (dClear - eCur[i]);
+          const ext = extEnergy ? extEnergy[i] : 0.0;
+          dose[i] = dose[i] + gain * (dClear - (eCur[i] + ext));
         }
       }
     }
 
+    const dMinOpt = opts && typeof opts.doseMin === "number" ? opts.doseMin : 0.0;
     const nUrpecLevels = opts && typeof opts.urpecLevels === "number" ? Math.max(2, Math.round(opts.urpecLevels)) : 15;
-    const dMinUrpec = 1.0 * dClear;
+    const dMinUrpec = Math.min(doseMax, Math.max(dMinOpt, 1.0 * dClear));
     const dMaxUrpec = Math.max(dMinUrpec, Math.min(doseMax, 2.0 * dClear));
     const dVals = new Float64Array(nUrpecLevels);
     const dDose = nUrpecLevels > 1 ? (dMaxUrpec - dMinUrpec) / (nUrpecLevels - 1) : 0.08;
@@ -956,14 +1000,16 @@
     };
   }
 
-  // 3D 5-Slice Thick-Resist Mack Dissolution Rate & Beam-Blur Effective Bottom Field (Mack 1987)
+  // 3D 5-Slice Thick-Resist Exponential Dill-Mack Dissolution & Beam-Blur Effective Bottom Field
   function getMackParams(beamKv, resistThicknessNm, mackOpts) {
     const is100 = beamKv >= 70;
-    const hNm = resistThicknessNm || 200.0;
+    const refThicknessNm = is100 ? 300.0 : 200.0;
+    const hNm = resistThicknessNm || refThicknessNm;
     const nSlices = 5;
     const spotSigma = is100 ? 2.2 : 2.5;
     const diffSigma = 1.8;
-    const depthSpread = (is100 ? 3.2 : 8.0) * (hNm / (is100 ? 300.0 : 200.0));
+    const hRatio = Math.max(hNm, 1.0) / Math.max(refThicknessNm, 1.0);
+    const depthSpread = (is100 ? 3.2 : 8.0) * Math.pow(hRatio, 1.5);
     const gamma =
       mackOpts && typeof mackOpts.gamma === "number" && mackOpts.gamma > 1.2
         ? mackOpts.gamma
@@ -974,22 +1020,28 @@
       mackOpts && typeof mackOpts.rMax === "number" && mackOpts.rMax > 0.5 ? mackOpts.rMax : 25.0;
     const rMin =
       mackOpts && typeof mackOpts.rMin === "number" && mackOpts.rMin >= 0.0 ? mackOpts.rMin : 0.03;
-    return { nSlices, spotSigma, diffSigma, depthSpread, gamma, rMax, rMin, mTh: 0.5, is100, hNm };
+    return { nSlices, spotSigma, diffSigma, depthSpread, gamma, rMax, rMin, mTh: 0.5, is100, hNm, refThicknessNm };
   }
 
   function evaluate3dMackBottomField(openEnergy, ny, nx, dxNm, eTh, resistThicknessNm, beamKv, mackOpts) {
     const mp = getMackParams(beamKv, resistThicknessNm, mackOpts);
     const latDiffPx = (mp.is100 ? 1.1 : 1.2) / dxNm;
+    const mTh = Math.min(0.95, Math.max(0.05, mp.mTh));
+    const eThSafe = Math.max(eTh, 1e-9);
+    const cDill = -Math.log(mTh) / eThSafe;
+    const mConvTh = 1.0 - mTh;
+    const aMack = ((mp.gamma + 1.0) / Math.max(mp.gamma - 1.0, 1e-6)) * Math.pow(mConvTh, mp.gamma);
 
-    const aMack = ((mp.gamma + 1.0) / Math.max(mp.gamma - 1.0, 1e-6)) * Math.pow(1.0 - mp.mTh, mp.gamma);
+    // Strictly bounded [0, 1] exponential Dill-Mack soluble resist fraction
     const mackSoluble = (eVal) => {
-      const eNorm = Math.max(eVal, 0.0) / Math.max(eTh, 1e-9);
-      const u = Math.pow(eNorm * (1.0 - mp.mTh), mp.gamma);
-      return ((aMack + 1.0) * u) / (aMack + u + 1e-30);
+      const mInhib = Math.exp(-cDill * Math.max(eVal, 0.0));
+      const mConv = Math.min(1.0, Math.max(0.0, 1.0 - mInhib));
+      const u = Math.pow(mConv, mp.gamma);
+      return Math.min(1.0, Math.max(0.0, ((aMack + 1.0) * u) / (aMack + u + 1e-30)));
     };
 
-    const rRef = mp.rMax * mackSoluble(eTh) + mp.rMin;
-    const tDev = mp.hNm / rRef;
+    const rRef = mp.rMin + (mp.rMax - mp.rMin) * mackSoluble(eThSafe);
+    const tDev = mp.hNm / Math.max(rRef, 1e-12);
     const dz = mp.hNm / mp.nSlices;
     const sigBase2 = mp.spotSigma * mp.spotSigma + mp.diffSigma * mp.diffSigma;
     const tClear = new Float64Array(ny * nx);
@@ -1002,15 +1054,22 @@
       for (let i = 0; i < ny * nx; i++) mSol[i] = mackSoluble(eSlice[i]);
       if (latDiffPx > 0.05) mSol = gaussianBlur2D(mSol, ny, nx, latDiffPx, false);
       for (let i = 0; i < ny * nx; i++) {
-        const rate = mp.rMax * mSol[i] + mp.rMin;
+        const rate = mp.rMin + (mp.rMax - mp.rMin) * mSol[i];
         tClear[i] += dz / Math.max(rate, 1e-9);
       }
     }
 
+    const effExp = Math.max(
+      1.0,
+      mp.gamma *
+        (aMack / (aMack + Math.pow(mConvTh, mp.gamma))) *
+        ((-Math.log(mTh) * mTh) / Math.max(mConvTh, 1e-6)) *
+        (((mp.rMax - mp.rMin) * mackSoluble(eThSafe)) / Math.max(rRef, 1e-12))
+    );
     const phiBot = new Float64Array(ny * nx);
-    const invGamma = 1.0 / mp.gamma;
+    const invEff = 1.0 / effExp;
     for (let i = 0; i < ny * nx; i++) {
-      phiBot[i] = eTh * Math.pow(Math.max(tDev / Math.max(tClear[i], 1e-9), 0.0), invGamma);
+      phiBot[i] = eThSafe * Math.pow(Math.max(tDev / Math.max(tClear[i], 1e-9), 0.0), invEff);
     }
     return phiBot;
   }
@@ -1075,28 +1134,137 @@
     };
   }
 
-  // Exact uncapped 2D sub-pixel Marching-Squares bidirectional EPE, 3*dx Corner EPE & 2D Boundary-Band NILS
+  function labelComponents4(binary, ny, nx) {
+    const n = ny * nx;
+    const labels = new Int32Array(n);
+    const queue = new Int32Array(n);
+    let nextLabel = 0;
+    for (let i = 0; i < n; i++) {
+      if (!binary[i] || labels[i] !== 0) continue;
+      nextLabel++;
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = i;
+      labels[i] = nextLabel;
+      while (head < tail) {
+        const cur = queue[head++];
+        const y = Math.floor(cur / nx);
+        const x = cur - y * nx;
+        if (x > 0 && binary[cur - 1] && labels[cur - 1] === 0) {
+          labels[cur - 1] = nextLabel;
+          queue[tail++] = cur - 1;
+        }
+        if (x + 1 < nx && binary[cur + 1] && labels[cur + 1] === 0) {
+          labels[cur + 1] = nextLabel;
+          queue[tail++] = cur + 1;
+        }
+        if (y > 0 && binary[cur - nx] && labels[cur - nx] === 0) {
+          labels[cur - nx] = nextLabel;
+          queue[tail++] = cur - nx;
+        }
+        if (y + 1 < ny && binary[cur + nx] && labels[cur + nx] === 0) {
+          labels[cur + nx] = nextLabel;
+          queue[tail++] = cur + nx;
+        }
+      }
+    }
+    return { labels, count: nextLabel };
+  }
+
+  function countBridgingPixels(target, energy, ny, nx, eTh) {
+    const n = ny * nx;
+    const tgtBool = new Uint8Array(n);
+    const clrBool = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      tgtBool[i] = target[i] > 0.5 ? 1 : 0;
+      clrBool[i] = energy[i] >= eTh ? 1 : 0;
+    }
+
+    const detached = new Uint8Array(n);
+    let detachedCnt = 0;
+    for (let y = 0; y < ny; y++) {
+      for (let x = 0; x < nx; x++) {
+        const idx = y * nx + x;
+        if (tgtBool[idx] || !clrBool[idx]) continue;
+        let nearTarget = false;
+        for (let dy = -2; dy <= 2 && !nearTarget; dy++) {
+          const yy = y + dy;
+          if (yy < 0 || yy >= ny) continue;
+          for (let dx = -2; dx <= 2; dx++) {
+            const xx = x + dx;
+            if (xx >= 0 && xx < nx && tgtBool[yy * nx + xx]) {
+              nearTarget = true;
+              break;
+            }
+          }
+        }
+        if (!nearTarget) {
+          detached[idx] = 1;
+          detachedCnt++;
+        }
+      }
+    }
+
+    const tgtComp = labelComponents4(tgtBool, ny, nx);
+    if (tgtComp.count < 2) return detachedCnt;
+    const clrComp = labelComponents4(clrBool, ny, nx);
+    if (clrComp.count === 0) return detachedCnt;
+
+    // Track distinct target labels overlapping each cleared component
+    const touched = new Array(clrComp.count + 1);
+    for (let i = 0; i < n; i++) {
+      const cId = clrComp.labels[i];
+      const tId = tgtComp.labels[i];
+      if (cId === 0 || tId === 0) continue;
+      let s = touched[cId];
+      if (!s) {
+        s = new Set();
+        touched[cId] = s;
+      }
+      s.add(tId);
+    }
+
+    const bridgedClr = new Uint8Array(clrComp.count + 1);
+    let anyBridged = false;
+    for (let cId = 1; cId <= clrComp.count; cId++) {
+      if (touched[cId] && touched[cId].size >= 2) {
+        bridgedClr[cId] = 1;
+        anyBridged = true;
+      }
+    }
+    if (!anyBridged) return detachedCnt;
+
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      if (detached[i] || (clrBool[i] && !tgtBool[i] && bridgedClr[clrComp.labels[i]])) {
+        total++;
+      }
+    }
+    return total;
+  }
+
+  // Exact uncapped 2D sub-pixel Marching-Squares bidirectional EPE, Corner EPE, bridging & 2D Boundary-Band NILS
   // Aligned 1-to-1 with Python `src/ebl_sim/evaluation/metrics.py`
-  function evaluateContourMetrics(target, energy, ny, nx, dxNm, eTh, nominalCdNm) {
-    const hx = Math.floor(nx / 2);
-    const hy = Math.floor(ny / 2);
+  function evaluateContourMetrics(target, energy, ny, nx, dxNm, eTh, nominalCdNm, cornerRadiusNm = 15.0) {
+    const cx = (nx - 1) * 0.5;
+    const cy = (ny - 1) * 0.5;
 
     // 1. Target half-pixel cell interfaces (equal weight = 1 per dxNm Manhattan edge segment)
     const tList = [];
     for (let y = 0; y < ny; y++) {
       const off = y * nx;
-      const yNm = (y - hy) * dxNm;
+      const yNm = (y - cy) * dxNm;
       for (let x = 0; x < nx - 1; x++) {
         if ((target[off + x] > 0.5) !== (target[off + x + 1] > 0.5)) {
-          tList.push((x + 0.5 - hx) * dxNm, yNm);
+          tList.push((x + 0.5 - cx) * dxNm, yNm);
         }
       }
     }
     for (let y = 0; y < ny - 1; y++) {
-      const yMidNm = (y + 0.5 - hy) * dxNm;
+      const yMidNm = (y + 0.5 - cy) * dxNm;
       for (let x = 0; x < nx; x++) {
         if ((target[y * nx + x] > 0.5) !== (target[(y + 1) * nx + x] > 0.5)) {
-          tList.push((x - hx) * dxNm, yMidNm);
+          tList.push((x - cx) * dxNm, yMidNm);
         }
       }
     }
@@ -1105,14 +1273,14 @@
     const pList = [];
     for (let y = 0; y < ny; y++) {
       const off = y * nx;
-      const yNm = (y - hy) * dxNm;
+      const yNm = (y - cy) * dxNm;
       for (let x = 0; x < nx - 1; x++) {
         const e0 = energy[off + x];
         const e1 = energy[off + x + 1];
         if ((e0 >= eTh) !== (e1 >= eTh)) {
           const denom = e1 - e0;
           const t = Math.abs(denom) > 1e-12 ? Math.max(0.0, Math.min(1.0, (eTh - e0) / denom)) : 0.5;
-          pList.push((x - hx + t) * dxNm, yNm);
+          pList.push((x - cx + t) * dxNm, yNm);
         }
       }
     }
@@ -1123,13 +1291,13 @@
         if ((e0 >= eTh) !== (e1 >= eTh)) {
           const denom = e1 - e0;
           const t = Math.abs(denom) > 1e-12 ? Math.max(0.0, Math.min(1.0, (eTh - e0) / denom)) : 0.5;
-          pList.push((x - hx) * dxNm, (y - hy + t) * dxNm);
+          pList.push((x - cx) * dxNm, (y - cy + t) * dxNm);
         }
       }
     }
 
-    // 3. Clearing fraction & bridging outside 2-px dilated guard
-    let coreCnt = 0, coreCleared = 0, allTgt = 0, allTgtCleared = 0, bridging = 0;
+    // 3. Clearing fraction & topological + detached bridging detection
+    let coreCnt = 0, coreCleared = 0, allTgt = 0, allTgtCleared = 0;
     for (let y = 0; y < ny; y++) {
       for (let x = 0; x < nx; x++) {
         const idx = y * nx + x;
@@ -1151,23 +1319,10 @@
             coreCnt++;
             if (isClr) coreCleared++;
           }
-        } else if (isClr) {
-          let nearTarget = false;
-          for (let dy = -2; dy <= 2 && !nearTarget; dy++) {
-            const yy = y + dy;
-            if (yy < 0 || yy >= ny) continue;
-            for (let dx = -2; dx <= 2; dx++) {
-              const xx = x + dx;
-              if (xx >= 0 && xx < nx && target[yy * nx + xx] > 0.5) {
-                nearTarget = true;
-                break;
-              }
-            }
-          }
-          if (!nearTarget) bridging++;
         }
       }
     }
+    const bridging = countBridgingPixels(target, energy, ny, nx, eTh);
     const clearingFraction =
       coreCnt > 0 ? coreCleared / coreCnt : allTgt > 0 ? allTgtCleared / allTgt : 1.0;
 
@@ -1199,7 +1354,7 @@
       };
     }
 
-    // 4. 2D Manhattan vertices (2x2 block sum == 1, 3, or diagonal-2) and <= 3*dxNm corner inclusion
+    // 4. 2D Manhattan vertices (2x2 block sum == 1, 3, or diagonal-2) and corner inclusion radius
     const cList = [];
     for (let y = 0; y < ny - 1; y++) {
       for (let x = 0; x < nx - 1; x++) {
@@ -1209,12 +1364,13 @@
         const b11 = target[(y + 1) * nx + x + 1] > 0.5 ? 1 : 0;
         const s = b00 + b01 + b10 + b11;
         if (s === 1 || s === 3 || (s === 2 && b00 === b11)) {
-          cList.push((x + 0.5 - hx) * dxNm, (y + 0.5 - hy) * dxNm);
+          cList.push((x + 0.5 - cx) * dxNm, (y + 0.5 - cy) * dxNm);
         }
       }
     }
-    const cornerIndex = cList.length > 0 ? build2DSpatialIndex(Float64Array.from(cList), 3.0 * dxNm) : null;
-    const cornerRadNm = 3.0 * dxNm + 1e-9;
+    const radNm = cornerRadiusNm === null || cornerRadiusNm === undefined ? 3.0 * dxNm : cornerRadiusNm;
+    const cornerIndex = cList.length > 0 ? build2DSpatialIndex(Float64Array.from(cList), Math.max(radNm, 3.0 * dxNm)) : null;
+    const cornerRadNm = radNm + 1e-9;
 
     const tPts = Float64Array.from(tList);
     const pPts = Float64Array.from(pList);
@@ -1244,6 +1400,10 @@
       const d = tIndex.nearestDist(px, py);
       sumSqAll += d * d;
       if (d > maxEpe) maxEpe = d;
+      if (cornerIndex && cornerIndex.nearestDist(px, py) <= cornerRadNm) {
+        cornerSumSq += d * d;
+        cornerCnt++;
+      }
     }
 
     const epeRms = Math.sqrt(sumSqAll / (nT + nP));
@@ -1346,6 +1506,66 @@
     return mask;
   }
 
+  function rasterizePolygonsNm(polygonsNm, ny, nx, dxNm) {
+    const mask = new Float64Array(ny * nx);
+    if (!polygonsNm || polygonsNm.length === 0) return mask;
+    const cx = (nx - 1) * 0.5;
+    const cy = (ny - 1) * 0.5;
+    const eps = 1e-9 * Math.max(dxNm, 1.0);
+
+    // Precompute bounding boxes for fast row/polygon rejection
+    const prepared = [];
+    for (const poly of polygonsNm) {
+      if (!poly || poly.length < 3) continue;
+      let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+      for (let k = 0; k < poly.length; k++) {
+        const px = poly[k][0];
+        const py = poly[k][1];
+        if (px < xMin) xMin = px;
+        if (px > xMax) xMax = px;
+        if (py < yMin) yMin = py;
+        if (py > yMax) yMax = py;
+      }
+      prepared.push({ poly, xMin, xMax, yMin, yMax });
+    }
+
+    for (let j = 0; j < ny; j++) {
+      const yTest = (j - cy) * dxNm + eps;
+      const off = j * nx;
+      for (let pIdx = 0; pIdx < prepared.length; pIdx++) {
+        const item = prepared[pIdx];
+        if (yTest < item.yMin || yTest >= item.yMax) continue;
+        const poly = item.poly;
+        const nV = poly.length;
+        const xs = [];
+        for (let k = 0, prev = nV - 1; k < nV; prev = k++) {
+          const x0 = poly[prev][0];
+          const y0 = poly[prev][1];
+          const x1 = poly[k][0];
+          const y1 = poly[k][1];
+          if ((y0 <= yTest && y1 > yTest) || (y1 <= yTest && y0 > yTest)) {
+            xs.push(x0 + ((yTest - y0) * (x1 - x0)) / (y1 - y0));
+          }
+        }
+        if (xs.length < 2) continue;
+        xs.sort((a, b) => a - b);
+        for (let s = 0; s + 1 < xs.length; s += 2) {
+          const xa = xs[s];
+          const xb = xs[s + 1];
+          const iStart = Math.max(0, Math.floor((xa - eps) / dxNm + cx));
+          const iEnd = Math.min(nx - 1, Math.ceil((xb - eps) / dxNm + cx));
+          for (let i = iStart; i <= iEnd; i++) {
+            const xTest = (i - cx) * dxNm + eps;
+            if (xTest >= xa && xTest < xb) {
+              mask[off + i] = 1.0;
+            }
+          }
+        }
+      }
+    }
+    return mask;
+  }
+
   global.EblPhysicsEngine = {
     erf,
     getOpenOperator,
@@ -1363,5 +1583,6 @@
     evaluateContourMetrics,
     decodeRleDose,
     rasterizeRectsNm,
+    rasterizePolygonsNm,
   };
 })(typeof window !== "undefined" ? window : globalThis);

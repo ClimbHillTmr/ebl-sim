@@ -114,18 +114,21 @@ def subpixel_width_nm(
 def target_interface_points_nm(
     target: np.ndarray,
     dx_nm: float,
+    *,
+    corner_radius_nm: float | None = 15.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return exact half-pixel cell-interface coordinates on the boundary of binary `target`.
 
     Returns:
       pts_nm: (M, 2) array of (x_nm, y_nm) interface midpoints (weight = 1 per dx_nm segment)
       normals: (M, 2) outward unit normals (nx, ny) pointing from inside (1) to outside (0)
-      is_corner: (M,) boolean mask marking points within 3.0 * dx_nm of a 2D Manhattan vertex
+      is_corner: (M,) boolean mask marking points within ``corner_radius_nm`` (default 15.0 nm;
+        if ``None``, falls back to ``3.0 * dx_nm``) of a 2D Manhattan vertex
     """
     mask = np.asarray(target) > 0.5
     ny, nx = mask.shape
-    x_centres = (np.arange(nx, dtype=float) - nx // 2) * dx_nm
-    y_centres = (np.arange(ny, dtype=float) - ny // 2) * dx_nm
+    x_centres = (np.arange(nx, dtype=float) - 0.5 * (nx - 1)) * dx_nm
+    y_centres = (np.arange(ny, dtype=float) - 0.5 * (ny - 1)) * dx_nm
 
     pts_list = []
     norm_list = []
@@ -176,7 +179,8 @@ def target_interface_points_nm(
         ])
         tree = spatial.cKDTree(corner_xy)
         dists, _ = tree.query(pts, k=1)
-        is_corner = dists <= 3.0 * dx_nm
+        rad_nm = 3.0 * float(dx_nm) if corner_radius_nm is None else float(corner_radius_nm)
+        is_corner = dists <= rad_nm + 1e-9
     else:
         is_corner = np.zeros((len(pts),), dtype=bool)
 
@@ -191,8 +195,8 @@ def extract_isocontour_points_nm(
     """Sub-pixel linear edge-crossing points of `energy == threshold` in nm coordinates."""
     e = np.asarray(energy, dtype=float)
     ny, nx = e.shape
-    x_centres = (np.arange(nx, dtype=float) - nx // 2) * dx_nm
-    y_centres = (np.arange(ny, dtype=float) - ny // 2) * dx_nm
+    x_centres = (np.arange(nx, dtype=float) - 0.5 * (nx - 1)) * dx_nm
+    y_centres = (np.arange(ny, dtype=float) - 0.5 * (ny - 1)) * dx_nm
     above = e >= threshold
 
     pts_list = []
@@ -244,6 +248,40 @@ class ContourMetrics:
     bridging_pixels: int
 
 
+def _count_bridging_pixels(mask: np.ndarray, cleared: np.ndarray) -> int:
+    """Count detached spurious clearing pixels AND narrow-gap topological bridge pixels."""
+    outside_guard = ~ndimage.binary_dilation(mask, iterations=2)
+    detached_px = int(np.count_nonzero(cleared & outside_guard))
+
+    tgt_labels, n_tgt = ndimage.label(mask)
+    if n_tgt < 2:
+        return detached_px
+
+    clr_labels, n_clr = ndimage.label(cleared)
+    if n_clr == 0:
+        return detached_px
+
+    # Any developed connected component overlapping >= 2 distinct target components bridges them.
+    t_nz = tgt_labels > 0
+    c_nz = clr_labels > 0
+    both = t_nz & c_nz
+    if not np.any(both):
+        return detached_px
+
+    # Fast unique pair check: (cleared_label, target_label)
+    pairs = np.unique(
+        np.column_stack([clr_labels[both], tgt_labels[both]]),
+        axis=0,
+    )
+    counts = np.bincount(pairs[:, 0], minlength=n_clr + 1)
+    bridged_clr_ids = np.flatnonzero(counts >= 2)
+    if len(bridged_clr_ids) == 0:
+        return detached_px
+
+    bridged_mask = np.isin(clr_labels, bridged_clr_ids) & cleared & (~mask)
+    return int(np.count_nonzero((cleared & outside_guard) | bridged_mask))
+
+
 def evaluate_contour_metrics(
     target: np.ndarray,
     energy: np.ndarray,
@@ -252,6 +290,7 @@ def evaluate_contour_metrics(
     threshold: float = 0.5,
     nominal_cd_nm: float = 100.0,
     uncensored_empty_inf: bool = False,
+    corner_radius_nm: float | None = 15.0,
 ) -> ContourMetrics:
     """Evaluate sub-pixel bidirectional EPE, corner EPE, edge NILS, clearing, and bridging.
 
@@ -259,6 +298,8 @@ def evaluate_contour_metrics(
     -----
     - Uses exact uncapped 2D Euclidean KD-tree queries over all sub-pixel Marching-Squares
       edge crossings (zero artificial search-window cap).
+    - Detects both detached satellite printing AND topological bridging of distinct target
+      components separated by narrow gaps ``<= 4 * dx_nm``.
     - When ``len(p_pts) == 0`` (complete non-clearing or total flood exposure), returns
       ``inf`` if ``uncensored_empty_inf=True``, otherwise ``0.5 * nominal_cd_nm`` sentinel
       paired with ``clearing_fraction`` so total pattern failure is detectable.
@@ -266,7 +307,9 @@ def evaluate_contour_metrics(
     mask = np.asarray(target) > 0.5
     e = np.asarray(energy, dtype=float)
 
-    t_pts, _t_normals, is_corner = target_interface_points_nm(mask, dx_nm)
+    t_pts, _t_normals, is_corner = target_interface_points_nm(
+        mask, dx_nm, corner_radius_nm=corner_radius_nm
+    )
     p_pts = extract_isocontour_points_nm(e, dx_nm, threshold=threshold)
 
     cleared = e >= threshold
@@ -275,8 +318,7 @@ def evaluate_contour_metrics(
         core = mask
     clearing_fraction = float(cleared[core].mean()) if np.any(core) else 1.0
 
-    outside_guard = ~ndimage.binary_dilation(mask, iterations=2)
-    bridging_pixels = int(np.count_nonzero(cleared & outside_guard))
+    bridging_pixels = _count_bridging_pixels(mask, cleared)
 
     if len(t_pts) == 0:
         return ContourMetrics(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, clearing_fraction, bridging_pixels)
@@ -291,7 +333,7 @@ def evaluate_contour_metrics(
     d_t2p, _ = p_tree.query(t_pts, k=1)
 
     t_tree = spatial.cKDTree(t_pts)
-    d_p2t, _ = t_tree.query(p_pts, k=1)
+    d_p2t, t_nn_idx = t_tree.query(p_pts, k=1)
 
     all_d = np.concatenate([d_t2p, d_p2t])
     epe_mean = float(np.mean(d_t2p))
@@ -299,7 +341,13 @@ def evaluate_contour_metrics(
     epe_p95 = float(np.percentile(all_d, 95))
     epe_max = float(np.max(all_d))
     if np.any(is_corner):
-        corner_rms = float(np.sqrt(np.mean(d_t2p[is_corner] ** 2)))
+        # Bidirectional corner EPE penalizes detached self-printed outer serifs near corners.
+        p_near_corner = is_corner[t_nn_idx]
+        if np.any(p_near_corner):
+            c_all = np.concatenate([d_t2p[is_corner], d_p2t[p_near_corner]])
+            corner_rms = float(np.sqrt(np.mean(c_all**2)))
+        else:
+            corner_rms = float(np.sqrt(np.mean(d_t2p[is_corner] ** 2)))
     else:
         corner_rms = epe_rms
 

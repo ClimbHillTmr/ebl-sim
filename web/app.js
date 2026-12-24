@@ -1,4 +1,4 @@
-/* EBL-Sim Clean-Room Open-Source Browser Workbench Controller v0.5.2 (MIT)
+/* EBL-Sim Clean-Room Open-Source Browser Workbench Controller v0.5.3 (MIT)
  * Single-screen 100dvh workbench with explicit same-operator disclaimer, uncapped 2D spatial-hash EPE,
  * bit-deterministic Manhattan coalescing, exposed hyperparameters, physical PSF validation & GDSII delivery spec.
  */
@@ -757,6 +757,7 @@
     const hyper = readHyperParams();
 
     let ny, nx, dxNm, targetRects, macroPads, psf, nominalCd, beamKv, title, geometrySlug, target;
+    let originNm = [0, 0];
 
     if (state.mode === "preset") {
       const c = B.cases[state.presetId];
@@ -807,8 +808,12 @@
       }
       ny = nPx; nx = nPx;
       targetRects = state.gdsParsed.rectsNm;
+      originNm = Array.isArray(state.gdsParsed.originNm) ? state.gdsParsed.originNm : [0, 0];
       macroPads = [];
-      target = E.rasterizeRectsNm(targetRects, ny, nx, dxNm);
+      target =
+        Array.isArray(state.gdsParsed.polygonsNm) && state.gdsParsed.polygonsNm.length > 0 && E.rasterizePolygonsNm
+          ? E.rasterizePolygonsNm(state.gdsParsed.polygonsNm, ny, nx, dxNm)
+          : E.rasterizeRectsNm(targetRects, ny, nx, dxNm);
       nominalCd = 80;
       const resolved = resolveAndValidatePsf(null, 30);
       psf = resolved.psf; beamKv = resolved.kv;
@@ -896,6 +901,7 @@
       ny,
       nx,
       dxNm,
+      originNm,
       xAxis,
       yAxis,
       eTh,
@@ -1513,7 +1519,7 @@
 
   function downloadClientGds(item, sim) {
     const { gdsBytes, doseTable, gdsSpec } = G.exportCoalescedGdsBinary(
-      item.coalRects, sim.ny, sim.nx, sim.dxNm, 1, "PEC_TOP"
+      item.coalRects, sim.ny, sim.nx, sim.dxNm, 1, "PEC_TOP", sim.originNm || [0, 0]
     );
     const stem = `${sim.geometrySlug}__${item.def.exportSlug}`;
     downloadBlob(gdsBytes, `${stem}.gds`, "application/octet-stream");
@@ -1523,7 +1529,7 @@
     const reductionPct = rawCount > 0 ? Number(((100.0 * (rawCount - mergedCount)) / rawCount).toFixed(2)) : 0.0;
     const meta = {
       schema_version: "ebl_sim.dose_table.v1",
-      generator: "EBL-Sim Clean-Room Browser Workbench v0.5.2 (MIT)",
+      generator: "EBL-Sim Clean-Room Browser Workbench v0.5.3 (MIT)",
       evaluation_scope: "same_operator_iso_model_residual",
       gds_file: `${stem}.gds`,
       dose_table_csv_file: `${stem}.dose_table.csv`,
@@ -1536,7 +1542,7 @@
       layer: gdsSpec.layer,
       cell_name: gdsSpec.cell_name,
       unit: 1e-6,
-      precision: 1e-9,
+      precision: 1e-10,
       user_unit_um: gdsSpec.user_unit_um,
       dbu_nm: gdsSpec.dbu_nm,
       dac_levels: sim.hyper.doseLevels,
@@ -1791,13 +1797,15 @@
           const lv = Number(el("gdsLayer").value);
           const parsed = G.parseGdsBuffer(reader.result, Number.isFinite(lv) ? lv : null);
           state.gdsParsed = { ...parsed, filename: f.name };
-          el("gdsStatusBox").textContent = `${f.name}: ${parsed.rectsNm.length} rects (${parsed.spanXNm}×${parsed.spanYNm} nm, DBU=${parsed.dbuNm}nm)`;
+          const nPolys = Array.isArray(parsed.polygonsNm) ? parsed.polygonsNm.length : parsed.rectsNm.length;
+          el("gdsStatusBox").textContent = `${f.name}: ${nPolys} polygons (${parsed.spanXNm}×${parsed.spanYNm} nm, DBU=${parsed.dbuNm}nm)`;
           runSimulation();
         } catch (_e1) {
           try {
             const pAny = G.parseGdsBuffer(reader.result, null);
             state.gdsParsed = { ...pAny, filename: f.name };
-            el("gdsStatusBox").textContent = `${f.name} (all layers): ${pAny.rectsNm.length} rects (DBU=${pAny.dbuNm}nm)`;
+            const nPolysAny = Array.isArray(pAny.polygonsNm) ? pAny.polygonsNm.length : pAny.rectsNm.length;
+            el("gdsStatusBox").textContent = `${f.name} (all layers): ${nPolysAny} polygons (DBU=${pAny.dbuNm}nm)`;
             runSimulation();
           } catch (err) {
             el("gdsStatusBox").textContent = `GDS parse error: ${err.message}`;
