@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EBL-Sim · 电子束光刻物理曝光与邻近效应校正开源工作台</title>
+  <meta name="description" content="Clean-room open-source 30/100 kV Electron-Beam Lithography (EBL) exposure physics, 2D Open-FFT, 3D Mack resist dissolution, and literature/open-source PEC benchmark workbench." />
+  <link rel="icon" type="image/png" href="./brand-mark.png" />
+  <link rel="stylesheet" href="./styles.css?v=20261224-2" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="back-link" href="/" title="Back to Homepage">
+        <img src="./brand-mark.png" width="19" height="19" alt="Qi Guo" />
+        <span data-zh="← 主页" data-en="← Home">← 主页</span>
+      </a>
+      <div class="brand-divider"></div>
+      <div class="brand-block">
+        <span class="version-pill">EBL-Sim v0.5.2 · MIT</span>
+        <h1 data-zh="电子束光刻物理曝光与开源 PEC 基准工作台" data-en="EBL Exposure Physics & Open-Source PEC Benchmark Workbench">电子束光刻物理曝光与开源 PEC 基准工作台</h1>
+        <span class="topbar-spec"
+              data-zh="Chang '75 PSF · Parikh '78/'79 · Kratschmer '81 · PROXECCO '93 · pecebl · urpec v4 · Yao '23 PESA"
+              data-en="Chang '75 PSF · Parikh '78/'79 · Kratschmer '81 · PROXECCO '93 · pecebl · urpec v4 · Yao '23 PESA">Chang '75 PSF · Parikh '78/'79 · Kratschmer '81 · PROXECCO '93 · pecebl · urpec v4 · Yao '23 PESA</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" id="openMetricsSpecBtn" class="nav-btn"
+              data-zh="📐 指标口径·收敛·GDS规范"
+              data-en="📐 Metrics · Grid · GDS Spec">📐 指标口径·收敛·GDS规范</button>
+      <button type="button" id="openProvenanceBtn" class="nav-btn accent-btn"
+              data-zh="📚 文献引用与开源库审计"
+              data-en="📚 Citations & OSS Audit">📚 文献引用与开源库审计</button>
+      <button type="button" id="shareRecipeBtn" class="nav-btn" data-zh="复制配方" data-en="Share URL">复制配方</button>
+      <button type="button" id="themeToggleBtn" class="nav-btn" title="Toggle Theme">☀ / ☾</button>
+      <button type="button" id="langToggleBtn" class="nav-btn">EN</button>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <aside class="control-rail">
+      <section class="card rail-card">
+        <div class="rail-head">
+          <span class="step-idx">01</span>
+          <h2 data-zh="版图输入模式" data-en="Layout Input">版图输入模式</h2>
+        </div>
+        <div class="mode-tabs" role="tablist">
+          <button type="button" class="mode-tab active" data-mode="preset" data-zh="标准集 G1–G10" data-en="G1–G10 Suite">标准集 G1–G10</button>
+          <button type="button" class="mode-tab" data-mode="custom" data-zh="手绘 / JSON" data-en="Draw / JSON">手绘 / JSON</button>
+          <button type="button" class="mode-tab" data-mode="gds" data-zh="本地 .gds" data-en="Local .gds">本地 .gds</button>
+        </div>
+
+        <div id="pane-preset" class="mode-pane active">
+          <select id="presetSelect" class="ctrl" autocomplete="off" aria-label="Select canonical test geometry"></select>
+          <div class="quick-row nowrap-row">
+            <button type="button" class="chip-btn" data-quick="G3" data-zh="G3 大垫" data-en="G3 Pad">G3 大垫</button>
+            <button type="button" class="chip-btn" data-quick="G5" data-zh="G5 拐角" data-en="G5 Corner">G5 拐角</button>
+            <button type="button" class="chip-btn" data-quick="G6" data-zh="G6 孔阵" data-en="G6 Array">G6 孔阵</button>
+            <button type="button" class="chip-btn" data-quick="G9" data-zh="G9 100kV" data-en="G9 100kV">G9 100kV</button>
+          </div>
+          <div id="presetInfoBox" class="info-box"></div>
+        </div>
+
+        <div id="pane-custom" class="mode-pane">
+          <div class="quick-row nowrap-row">
+            <button type="button" class="chip-btn" id="tplLCorner" data-zh="L拐角" data-en="L-Corner">L拐角</button>
+            <button type="button" class="chip-btn" id="tplDense3" data-zh="三线" data-en="3×Dense">三线</button>
+            <button type="button" class="chip-btn" id="tplLineEnd" data-zh="线端" data-en="Gap">线端</button>
+            <button type="button" class="chip-btn" id="tplAddMacro" data-zh="+宏垫" data-en="+Macro">+宏垫</button>
+            <button type="button" class="chip-btn danger" id="tplClear" data-zh="清空" data-en="Clear">清空</button>
+          </div>
+          <div class="draw-wrap">
+            <canvas id="drawCanvas" width="128" height="128" title="Click & drag to add Manhattan rectangles"></canvas>
+          </div>
+          <div class="grid-3 compact-top">
+            <div>
+              <label class="lbl" for="customFov">FOV (nm)</label>
+              <input id="customFov" type="number" class="ctrl" autocomplete="off" value="1000" min="300" max="3000" step="100" />
+            </div>
+            <div>
+              <label class="lbl" for="customDx">dx (nm)</label>
+              <input id="customDx" type="number" class="ctrl" autocomplete="off" value="5" min="2" max="25" step="1" />
+            </div>
+            <div>
+              <label class="lbl" for="customCd">CD (nm)</label>
+              <input id="customCd" type="number" class="ctrl" autocomplete="off" value="100" min="20" max="500" step="10" />
+            </div>
+          </div>
+          <details class="json-drawer">
+            <summary data-zh="编辑 JSON 矩形与外部宏垫坐标" data-en="Edit JSON Rectangles & Macro Pads">编辑 JSON 矩形与外部宏垫坐标</summary>
+            <label class="lbl" for="customRectsText" data-zh="目标矩形 [[x0,y0,x1,y1], ...] (nm)" data-en="Target Rects [[x0,y0,x1,y1], ...] (nm)">目标矩形 [[x0,y0,x1,y1], ...] (nm)</label>
+            <textarea id="customRectsText" class="ctrl mono" autocomplete="off" rows="2"></textarea>
+            <label class="lbl" for="customMacrosText" data-zh="外部宏垫 [[x0,x1,y0,y1,dose], ...]" data-en="Macro Pads [[x0,x1,y0,y1,dose], ...]">外部宏垫 [[x0,x1,y0,y1,dose], ...]</label>
+            <textarea id="customMacrosText" class="ctrl mono" autocomplete="off" rows="2">[]</textarea>
+          </details>
+        </div>
+
+        <div id="pane-gds" class="mode-pane">
+          <input id="gdsFileInput" type="file" accept=".gds,.gdsii,.gds2" class="ctrl" autocomplete="off" />
+          <div class="grid-2 compact-top">
+            <div>
+              <label class="lbl" for="gdsLayer">GDS Layer</label>
+              <input id="gdsLayer" type="number" class="ctrl" autocomplete="off" value="1" min="0" max="255" />
+            </div>
+            <div>
+              <label class="lbl" for="gdsDx">dx (nm)</label>
+              <input id="gdsDx" type="number" class="ctrl" autocomplete="off" value="5" min="2" max="50" />
+            </div>
+          </div>
+          <div id="gdsStatusBox" class="info-box" data-zh="纯浏览器解析 IBM-REAL8 二进制 .gds（默认 Layer 1 / DBU=1nm）；可从右表导出 .gds 后回导验证。" data-en="100% in-browser binary IBM-REAL8 .gds parser (Layer 1 / DBU=1nm); export any .gds on the right and re-import to test.">纯浏览器解析 IBM-REAL8 二进制 .gds（默认 Layer 1 / DBU=1nm）；可从右表导出 .gds 后回导验证。</div>
+        </div>
+      </section>
+
+      <section class="card rail-card">
+        <div class="rail-head rail-head-between">
+          <div class="rail-head-left">
+            <span class="step-idx">02</span>
+            <h2 data-zh="物理正向模型 (Chang '75 / Mack '87)" data-en="Forward Physics (Chang '75 / Mack '87)">物理正向模型 (Chang '75 / Mack '87)</h2>
+          </div>
+          <span id="activePsfReadout" class="mono param-chip">α=10 · β=2.85µm · η=0.67</span>
+        </div>
+
+        <select id="psfRegimeSelect" class="ctrl" autocomplete="off" aria-label="Beam Voltage PSF">
+          <option value="case" data-zh="算例标配双高斯 PSF (30/100 kV)" data-en="Case Default Double-Gaussian PSF">算例标配双高斯 PSF (30/100 kV)</option>
+          <option value="30kV">30 kV Si / PMMA (α=10nm, β=2.85µm, η=0.67)</option>
+          <option value="100kV">100 kV Si Long-Range (α=10nm, β=30µm, η=0.85)</option>
+          <option value="custom" data-zh="自定义双高斯 PSF (α, β, η 物理校验)" data-en="Custom Double-Gaussian (α, β, η)">自定义双高斯 PSF (α, β, η 物理校验)</option>
+        </select>
+
+        <div id="psfCustomInputs" class="grid-3 compact-top hidden">
+          <div>
+            <label class="lbl" for="alphaIn">α (nm) [1..300]</label>
+            <input id="alphaIn" type="number" class="ctrl" autocomplete="off" value="10" min="1" max="300" step="0.5" />
+          </div>
+          <div>
+            <label class="lbl" for="betaIn">β (nm) [β≥5α]</label>
+            <input id="betaIn" type="number" class="ctrl" autocomplete="off" value="2850" min="50" max="100000" step="50" />
+          </div>
+          <div>
+            <label class="lbl" for="etaIn">η [≥0]</label>
+            <input id="etaIn" type="number" class="ctrl" autocomplete="off" value="0.67" min="0" max="3.0" step="0.01" />
+          </div>
+        </div>
+        <div id="psfConstraintMsg" class="constraint-warn hidden" role="alert"></div>
+
+        <div class="slider-block compact-top">
+          <div class="slider-inline">
+            <span class="slider-lbl" data-zh="清胶阈值 E_th" data-en="Threshold E_th">清胶阈值 E_th</span>
+            <input id="ethSlider" type="range" autocomplete="off" min="0.36" max="0.64" step="0.01" value="0.50" />
+            <strong id="ethValLabel" class="mono slider-val">0.50</strong>
+          </div>
+          <div class="slider-ticks mono"><span>0.36</span><span>0.50</span><span>0.64</span></div>
+        </div>
+
+        <label class="check-line">
+          <input id="mack3dToggle" type="checkbox" autocomplete="off" />
+          <span data-zh="启用 Mack (1987) 五层厚胶三维显影积分" data-en="Enable Mack (1987) 5-Slice 3D Dissolution">启用 Mack (1987) 五层厚胶三维显影积分</span>
+        </label>
+        <div id="mackParamsPanel" class="mack-panel hidden">
+          <div class="slider-block">
+            <div class="slider-inline">
+              <span class="slider-lbl" data-zh="胶厚 H_resist" data-en="Resist H">胶厚 H_resist</span>
+              <input id="thickSlider" type="range" autocomplete="off" min="80" max="450" step="10" value="200" />
+              <strong id="thickValLabel" class="mono slider-val">200nm</strong>
+            </div>
+            <div class="slider-ticks mono"><span>80nm</span><span>265nm</span><span>450nm</span></div>
+          </div>
+          <div class="grid-3 compact-top">
+            <div>
+              <label class="lbl" for="mackGammaIn">γ (对比度)</label>
+              <input id="mackGammaIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="7.5" min="1.5" max="25" step="0.5" />
+            </div>
+            <div>
+              <label class="lbl" for="mackRmaxIn">R_max (nm/s)</label>
+              <input id="mackRmaxIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="25.0" min="1" max="200" step="1" />
+            </div>
+            <div>
+              <label class="lbl" for="mackRminIn">R_min (nm/s)</label>
+              <input id="mackRminIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="0.03" min="0" max="2" step="0.01" />
+            </div>
+          </div>
+          <div id="mackReadonlyMeta" class="param-readonly mono">5-slice · m_th=0.50 · σ_spot=2.5nm · σ_diff=1.8nm</div>
+        </div>
+      </section>
+
+      <section class="card rail-card rail-solvers">
+        <div class="rail-head rail-head-between">
+          <div class="rail-head-left">
+            <span class="step-idx">03</span>
+            <h2 data-zh="开源库与文献 PEC 方案" data-en="OSS & Literature Solvers">开源库与文献 PEC 方案</h2>
+          </div>
+          <button type="button" id="railAuditLink" class="inline-text-btn"
+                  data-zh="还原度详情 →" data-en="Audit Details →">还原度详情 →</button>
+        </div>
+
+        <div id="solverParamSummary" class="param-readonly mono">D∈[0.039, 2.50]× · 64级 DAC · ε=0.025 · urpec 6步/15档 · Parikh 10/40nm</div>
+
+        <details class="hyper-drawer">
+          <summary data-zh="⚙ 展开求解器超参、剂量上下限与 64 级量化设置" data-en="⚙ Solver Hyperparams, Dose Bounds & 64-Level DAC">⚙ 展开求解器超参、剂量上下限与 64 级量化设置</summary>
+          <div class="grid-3 compact-top">
+            <div>
+              <label class="lbl" for="doseMinIn">D_min (×)</label>
+              <input id="doseMinIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="0.0391" min="0" max="1.2" step="0.01" />
+            </div>
+            <div>
+              <label class="lbl" for="doseMaxIn">D_max (×)</label>
+              <input id="doseMaxIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="2.50" min="1.0" max="4.0" step="0.1" />
+            </div>
+            <div>
+              <label class="lbl" for="doseLevelsIn" data-zh="量化级数" data-en="DAC Lvls">量化级数</label>
+              <input id="doseLevelsIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="64" min="2" max="256" step="1" />
+            </div>
+          </div>
+          <div class="grid-3 compact-top">
+            <div>
+              <label class="lbl" for="wienerEpsIn">Wiener ε</label>
+              <input id="wienerEpsIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="0.025" min="0.001" max="0.5" step="0.005" />
+            </div>
+            <div>
+              <label class="lbl" for="urpecItersIn">urpec 步数</label>
+              <input id="urpecItersIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="6" min="1" max="30" step="1" />
+            </div>
+            <div>
+              <label class="lbl" for="urpecGainIn">urpec 增益</label>
+              <input id="urpecGainIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="1.20" min="0.2" max="2.0" step="0.05" />
+            </div>
+          </div>
+          <div class="grid-4 compact-top">
+            <div>
+              <label class="lbl" for="urpecLvlsIn">urpec 档</label>
+              <input id="urpecLvlsIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="15" min="2" max="64" step="1" />
+            </div>
+            <div>
+              <label class="lbl" for="parikhEdgeIn">Parikh 边(nm)</label>
+              <input id="parikhEdgeIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="10" min="5" max="40" step="5" />
+            </div>
+            <div>
+              <label class="lbl" for="parikhBlockIn">子块(nm)</label>
+              <input id="parikhBlockIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="40" min="15" max="120" step="5" />
+            </div>
+            <div>
+              <label class="lbl" for="parikhItersIn">Parikh 步</label>
+              <input id="parikhItersIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="10" min="1" max="40" step="1" />
+            </div>
+          </div>
+          <div class="grid-2 compact-top">
+            <div>
+              <label class="lbl" for="pesaItersIn">PESA 最大步 (D∈{0,1})</label>
+              <input id="pesaItersIn" type="number" class="ctrl ctrl-xs mono" autocomplete="off" value="20" min="1" max="50" step="1" />
+            </div>
+            <div class="reset-hyper-wrap">
+              <button type="button" id="resetHyperBtn" class="chip-btn" data-zh="恢复文献默认超参" data-en="Reset Literature Defaults">恢复文献默认超参</button>
+            </div>
+          </div>
+        </details>
+
+        <div id="solverToggles" class="solver-list"></div>
+        <div class="rail-footer">
+          <button type="button" id="recomputeBtn" class="primary-btn" data-zh="↻ 立即重算物理场与显影轮廓" data-en="↻ Recompute Physics & Contours">↻ 立即重算物理场与显影轮廓</button>
+          <div class="cleanroom-box"
+               data-zh="Clean-Room MIT：零拷贝复现开源库与文献方程 · 5nm 网格多级求解中位离散误差 ±0.07 nm (P90 ±0.18 nm)。"
+               data-en="Clean-Room MIT: Zero-copy equation reproduction · 5nm grid median discretization error ±0.07 nm (P90 ±0.18 nm).">
+            Clean-Room MIT：零拷贝复现开源库与文献方程 · 5nm 网格多级求解中位离散误差 ±0.07 nm (P90 ±0.18 nm)。
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <section class="stage-main">
+      <div class="top-hud">
+        <div class="kpi-strip">
+          <div class="kpi-box highlight">
+            <div class="kpi-meta">
+              <span class="kpi-title" data-zh="最优方案 EPE RMS (同算子)" data-en="Best Iso-Op EPE RMS">最优方案 EPE RMS (同算子)</span>
+              <span id="kpiBestSub" class="kpi-foot">--</span>
+            </div>
+            <strong id="kpiBestVal" class="kpi-num">--</strong>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-meta">
+              <span class="kpi-title" data-zh="无校正曝光基准 (无截断2D)" data-en="Uncorrected Raw (Uncapped 2D)">无校正曝光基准 (无截断2D)</span>
+              <span id="kpiRawSub" class="kpi-foot">--</span>
+            </div>
+            <strong id="kpiRawVal" class="kpi-num">--</strong>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-meta">
+              <span class="kpi-title" data-zh="相对无校正误差变化 (Δnm / %)" data-en="EPE Change vs. Raw (Δnm / %)">相对无校正误差变化 (Δnm / %)</span>
+              <span id="kpiGainSub" class="kpi-foot">--</span>
+            </div>
+            <strong id="kpiGainVal" class="kpi-num">--</strong>
+          </div>
+          <div class="kpi-box">
+            <div class="kpi-meta">
+              <span class="kpi-title" data-zh="确定性求解与 GDSII 交付" data-en="Deterministic Solve & GDSII">确定性求解与 GDSII 交付</span>
+              <span id="kpiTimeSub" class="kpi-foot">--</span>
+            </div>
+            <strong id="kpiTimeVal" class="kpi-num">--</strong>
+          </div>
+        </div>
+        <div class="disclaimer-strip">
+          <span class="disclaimer-tag"
+                data-zh="同算子评估：同一 PSF/网格/阈值生成并评分，为同模型自洽残差，非预测精度"
+                data-en="Same-Operator Evaluation: Generated & scored on identical PSF/grid/threshold — iso-model self-consistent residual, NOT predictive wafer accuracy">同算子评估：同一 PSF/网格/阈值生成并评分，为同模型自洽残差，非预测精度</span>
+          <span class="disclaimer-meta"
+                data-zh="EPE: 半像素曼哈顿边等权采样 + 3·dx 角部 + 2px 边界带 NILS · 5nm vs 2.5nm 中位离散误差 ±0.07 nm"
+                data-en="EPE: equal-weight dx edge samples + 3·dx corners + 2px band NILS · 5nm vs 2.5nm median grid error ±0.07 nm">EPE: 半像素曼哈顿边等权采样 + 3·dx 角部 + 2px 边界带 NILS · 5nm vs 2.5nm 中位离散误差 ±0.07 nm</span>
+          <button type="button" id="bannerSpecLink" class="inline-text-btn"
+                  data-zh="公式与GDS规范 →" data-en="Formulas & GDS Spec →">公式与GDS规范 →</button>
+        </div>
+      </div>
+
+      <section class="card stage-heatmaps">
+        <div class="card-top">
+          <div class="card-title-group">
+            <h2 data-zh="二维物理场与亚像素显影轮廓" data-en="2D Physical Maps & Sub-Pixel Contours">二维物理场与亚像素显影轮廓</h2>
+            <div class="map-mode-pills" role="group" aria-label="Heatmap display field">
+              <button type="button" class="chip-btn active-chip" data-mapmode="dose" data-zh="剂量 D(x,y)" data-en="Dose D(x,y)">剂量 D(x,y)</button>
+              <button type="button" class="chip-btn" data-mapmode="energy" data-zh="能量 E(x,y)" data-en="Energy E(x,y)">能量 E(x,y)</button>
+              <button type="button" class="chip-btn" data-mapmode="xor" data-zh="轮廓偏差 XOR" data-en="Contour XOR">轮廓偏差 XOR</button>
+            </div>
+            <span id="hoverProbeReadout" class="probe-pill mono" data-zh="移动鼠标探针读取 (x,y) · D · E" data-en="Hover map to probe (x,y) · D · E">移动鼠标探针读取 (x,y) · D · E</span>
+          </div>
+          <div class="hm-toolbar">
+            <span id="cbarClipBadge" class="clip-badge hidden"></span>
+            <button type="button" id="zoomRoiBtn" class="chip-btn active-chip" data-zh="🔍 聚焦 ROI" data-en="🔍 Zoom ROI">🔍 聚焦 ROI</button>
+            <div id="cbarBox" class="cbar">
+              <span id="cbarMin">0</span>
+              <div id="cbarGrad" class="cbar-grad"></div>
+              <span id="cbarMax">2.5×</span>
+            </div>
+          </div>
+        </div>
+        <div id="heatmapCards" class="heatmap-grid"></div>
+      </section>
+
+      <div class="bottom-split">
+        <section class="card stage-cutline">
+          <div class="card-top">
+            <h2 data-zh="一维截面 E(x) / D(x)" data-en="1D Cutline E(x) / D(x)">一维截面 E(x) / D(x)</h2>
+            <div class="cut-controls">
+              <select id="profileFieldSelect" class="ctrl ctrl-sm" autocomplete="off" aria-label="Profile field">
+                <option value="energy" data-zh="沉积能量 E(x)" data-en="Energy E(x)">沉积能量 E(x)</option>
+                <option value="dose" data-zh="入射剂量 D(x)" data-en="Dose D(x)">入射剂量 D(x)</option>
+              </select>
+              <span class="mono cut-readout">y=<strong id="cutYReadout">0</strong>nm</span>
+              <span id="cutYMinTick" class="mono tick-mini">-600</span>
+              <input id="cutYSlider" type="range" autocomplete="off" min="-600" max="600" step="5" value="0" aria-label="Cutline Y" />
+              <span id="cutYMaxTick" class="mono tick-mini">+600</span>
+            </div>
+          </div>
+          <div id="cutlineLegend" class="cutline-legend"></div>
+          <div id="svgChartBox" class="svg-box"></div>
+        </section>
+
+        <section class="card stage-table">
+          <div class="card-top">
+            <div class="table-title-col">
+              <h2 data-zh="同算子定量排行 · 文献溯源与 GDSII 剂量表交付" data-en="Iso-Operator Leaderboard · Provenance & GDSII Delivery">同算子定量排行 · 文献溯源与 GDSII 剂量表交付</h2>
+              <span id="gdsEncodingHint" class="gds-hint mono"
+                    data-zh="GDSII: &lt;几何&gt;__&lt;求解器&gt;.gds · Layer 1 · Datatype 0..63 (64级) · Unit 1µm / DBU 1nm + .dose_table.{json,csv}"
+                    data-en="GDSII: &lt;geom&gt;__&lt;solver&gt;.gds · Layer 1 · Datatype 0..63 (64-lvl) · Unit 1µm / DBU 1nm + .dose_table.{json,csv}">GDSII: &lt;几何&gt;__&lt;求解器&gt;.gds · Layer 1 · Datatype 0..63 (64级) · Unit 1µm / DBU 1nm + .dose_table.{json,csv}</span>
+            </div>
+            <span id="oracleFootNote" class="oracle-pill">--</span>
+          </div>
+          <div class="table-scroll">
+            <table class="rank-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th data-zh="方案" data-en="Solver">方案</th>
+                  <th data-zh="来源 / 开源库" data-en="Source / OSS">来源 / 开源库</th>
+                  <th>RMS</th>
+                  <th>Max</th>
+                  <th data-zh="降幅" data-en="Gain">降幅</th>
+                  <th data-zh="角部" data-en="Corner">角部</th>
+                  <th>NILS</th>
+                  <th data-zh="剂量 [min,max]" data-en="Dose [min,max]">剂量 [min,max]</th>
+                  <th data-zh="合并块" data-en="Shapes">合并块</th>
+                  <th>GDS+表</th>
+                </tr>
+              </thead>
+              <tbody id="rankTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="provenanceDialog" class="prov-dialog" aria-labelledby="provDialogTitle">
+    <div class="prov-head">
+      <div>
+        <span class="prov-eyebrow">PROVENANCE · METRICS · GRID CONVERGENCE · GDSII DELIVERY</span>
+        <h2 id="provDialogTitle" data-zh="算法文献溯源、开源库还原度审计与指标/GDSII 规范" data-en="Literature Provenance, OSS Fidelity Audit, Metrics & GDSII Spec">算法文献溯源、开源库还原度审计与指标/GDSII 规范</h2>
+      </div>
+      <button type="button" id="closeProvenanceBtn" class="prov-close" aria-label="Close">×</button>
+    </div>
+    <div class="prov-tabs" role="tablist">
+      <button type="button" class="prov-tab active" data-provtab="audit" data-zh="1. 开源库源码还原度审计" data-en="1. Open-Source Repo Fidelity Audit">1. 开源库源码还原度审计</button>
+      <button type="button" class="prov-tab" data-provtab="metrics" data-zh="2. 指标口径、网格收敛 (5 vs 2.5 nm) 与 GDSII 规范" data-en="2. Metric Definitions, Grid Convergence & GDSII Spec">2. 指标口径、网格收敛 (5 vs 2.5 nm) 与 GDSII 规范</button>
+      <button type="button" class="prov-tab" data-provtab="papers" data-zh="3. 经典物理与算法参考文献 (DOI & BibTeX)" data-en="3. Foundational Papers (Verified DOIs & BibTeX)">3. 经典物理与算法参考文献 (DOI & BibTeX)</button>
+      <button type="button" class="prov-tab" data-provtab="license" data-zh="4. Clean-Room 许可证合规边界" data-en="4. Clean-Room Licensing & IP Isolation">4. Clean-Room 许可证合规边界</button>
+    </div>
+    <div id="provBody" class="prov-body"></div>
+  </dialog>
+
+  <div id="toastMsg" class="toast hidden" role="status"></div>
+
+  <script src="./g1_g10_geometries.js?v=20261224-2"></script>
+  <script src="./physics_pec_engine.js?v=20261224-2"></script>
+  <script src="./gds_codec.js?v=20261224-2"></script>
+  <script src="./app.js?v=20261224-2"></script>
+</body>
+</html>

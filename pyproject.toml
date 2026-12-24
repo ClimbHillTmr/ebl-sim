@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ebl-sim"
+version = "0.5.0"
+description = "Clean-room open-source 30/100 kV Electron-Beam Lithography (EBL) exposure physics, 3D Mack resist model, GDSII I/O, and textbook PEC workbench"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+gds = ["gdstk>=0.9"]
+dev = ["pytest>=8.0", "gdstk>=0.9"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
